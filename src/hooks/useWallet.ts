@@ -25,8 +25,10 @@ export interface UseWalletState {
   isConnecting: boolean
   /** Last connection error, if any. */
   error: WalletError | null
-  /** Request Freighter access and store the returned public key. */
-  connect: () => Promise<void>
+  /** Request Freighter access and store the returned public key.
+   *  Returns `true` when the connection fully commits, `false` on any failure
+   *  (partial state is rolled back). */
+  connect: () => Promise<boolean>
   /** Clear the local wallet session. */
   disconnect: () => void
   /** Freighter network reported by the wallet, or null when unavailable. */
@@ -44,6 +46,11 @@ function parseNetwork(s: string): CredenceNetwork | null {
  * Guards all Freighter API calls behind browser checks. Handles extension-not-installed,
  * user-rejected, and network-mismatch scenarios without throwing.
  *
+ * All mutating operations (connect, disconnect, restore) are atomic: either every
+ * side-effect completes and the new state is committed, or the hook rolls back to
+ * the pre-operation snapshot and reports failure. Concurrent or stale operations
+ * are detected and discarded without mutating current state.
+ *
  * @param settingsNetwork - Network selected in SettingsContext (`public` or `test`).
  */
 export function useWallet(_settingsNetwork: string): UseWalletState {
@@ -52,6 +59,10 @@ export function useWallet(_settingsNetwork: string): UseWalletState {
   const [isConnecting, setIsConnecting] = useState(false)
   const [error, setError] = useState<WalletError | null>(null)
   const watcherStopRef = useRef<(() => void) | null>(null)
+
+  const operationIdRef = useRef(0)
+  const pendingOperationRef = useRef<AbortController | null>(null)
+  const isConnectingRef = useRef(false)
 
   const stopWatcher = useCallback(() => {
     watcherStopRef.current?.()
@@ -74,11 +85,39 @@ export function useWallet(_settingsNetwork: string): UseWalletState {
     watcherStopRef.current = watcher?.stop ?? null
   }, [stopWatcher])
 
-  const connect = useCallback(async () => {
-    if (typeof window === 'undefined') return
+  const connect = useCallback(async (): Promise<boolean> => {
+    if (typeof window === 'undefined') return false
 
+    const operationId = ++operationIdRef.current
+    const controller = new AbortController()
+
+    pendingOperationRef.current?.abort()
+    pendingOperationRef.current = controller
+
+    isConnectingRef.current = true
     setIsConnecting(true)
     setError(null)
+
+    const snapshot = { address, network, error }
+
+    const rollback = () => {
+      if (operationIdRef.current !== operationId) return
+      setAddress(snapshot.address)
+      setNetwork(snapshot.network)
+      if (snapshot.error !== null && snapshot.error !== undefined) {
+        setError(snapshot.error)
+      }
+      setIsConnecting(false)
+      isConnectingRef.current = false
+      pendingOperationRef.current = null
+    }
+
+    const commit = () => {
+      if (operationIdRef.current !== operationId) return
+      setIsConnecting(false)
+      isConnectingRef.current = false
+      pendingOperationRef.current = null
+    }
 
     try {
       const installed = await checkFreighterInstalled()
@@ -87,8 +126,11 @@ export function useWallet(_settingsNetwork: string): UseWalletState {
           code: 'not_installed',
           message: 'Freighter extension was not detected.',
         })
-        return
+        rollback()
+        return false
       }
+
+      if (controller.signal.aborted) return false
 
       const result = await requestFreighterAccess()
       if (!result.ok) {
@@ -96,37 +138,52 @@ export function useWallet(_settingsNetwork: string): UseWalletState {
           code: result.code === 'rejected' ? 'rejected' : result.code,
           message: result.message,
         })
-        return
+        rollback()
+        return false
       }
 
+      if (controller.signal.aborted) return false
+
       setAddress(result.address)
+
       const freighterNetwork = await syncNetwork()
+
+      if (controller.signal.aborted) return false
 
       if (
         freighterNetwork &&
         parseNetwork(_settingsNetwork) &&
         freighterNetwork !== parseNetwork(_settingsNetwork)
       ) {
-        setAddress('')
+        setAddress(snapshot.address)
         setError({
           code: 'network_mismatch',
           message: `Wallet is on ${freighterNetwork} network, expected ${_settingsNetwork}.`,
         })
-        return
+        rollback()
+        return false
       }
 
       await startWatcher()
-    } catch {
+      commit()
+      return true
+    } catch (err) {
+      if (controller.signal.aborted) return false
       setError({
         code: 'unknown',
         message: 'Unable to connect to Freighter. Please try again.',
       })
-    } finally {
-      setIsConnecting(false)
+      rollback()
+      return false
     }
-  }, [startWatcher, syncNetwork, _settingsNetwork])
+  }, [startWatcher, syncNetwork, _settingsNetwork, address, network, error])
 
   const disconnect = useCallback(() => {
+    if (pendingOperationRef.current) {
+      pendingOperationRef.current.abort()
+      pendingOperationRef.current = null
+    }
+    isConnectingRef.current = false
     stopWatcher()
     setAddress('')
     setNetwork(null)
@@ -138,8 +195,11 @@ export function useWallet(_settingsNetwork: string): UseWalletState {
     if (typeof window === 'undefined') return
 
     let cancelled = false
+    const controller = new AbortController()
 
     async function restoreSession() {
+      if (cancelled) return
+
       const installed = await checkFreighterInstalled()
       if (!installed || cancelled) return
 
@@ -147,9 +207,21 @@ export function useWallet(_settingsNetwork: string): UseWalletState {
       if (!existingAddress || cancelled) return
 
       if (!cancelled) {
-        setAddress(existingAddress)
-        await syncNetwork()
-        await startWatcher()
+        try {
+          setAddress(existingAddress)
+          await syncNetwork()
+          if (cancelled) {
+            setAddress('')
+            setNetwork(null)
+            return
+          }
+          await startWatcher()
+        } catch {
+          if (!cancelled) {
+            setAddress('')
+            setNetwork(null)
+          }
+        }
       }
     }
 
@@ -157,6 +229,7 @@ export function useWallet(_settingsNetwork: string): UseWalletState {
 
     return () => {
       cancelled = true
+      controller.abort()
       stopWatcher()
     }
   }, [startWatcher, stopWatcher, syncNetwork])

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 
 export interface UseQueryOptions {
   enabled?: boolean
+  /** When true, clears `data` and `error` when the query is disabled. Default `false`. */
+  resetOnDisable?: boolean
 }
 
 export interface UseQueryResult<T> {
@@ -21,7 +23,7 @@ export function useQuery<T>(
   queryFn: () => Promise<T>,
   options: UseQueryOptions = {}
 ): UseQueryResult<T> {
-  const { enabled = true } = options
+  const { enabled = true, resetOnDisable = false } = options
 
   const [data, setData] = useState<T | undefined>(undefined)
   const [error, setError] = useState<Error | null>(null)
@@ -80,8 +82,12 @@ export function useQuery<T>(
       void refetch()
     } else {
       setIsLoading(false)
+      if (resetOnDisable) {
+        setData(undefined)
+        setError(null)
+      }
     }
-  }, [enabled, refetch])
+  }, [enabled, refetch, resetOnDisable])
 
   return { data, error, isLoading, refetch }
 }

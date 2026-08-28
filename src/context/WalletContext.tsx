@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback, useEffect } from 'react'
+import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useSettings } from './SettingsContext'
 import { useWallet as useWalletState, type UseWalletState } from '../hooks/useWallet'
@@ -20,7 +20,7 @@ const defaultWalletState: WalletContextValue = {
   connected: false,
   isConnecting: false,
   error: null,
-  connect: async () => {},
+  connect: async () => false,
   disconnect: () => {},
   network: null,
   lastReauthTime: null,
@@ -51,6 +51,18 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [showWarning, setShowWarning] = useState(false)
   const [lastReauthTime, setLastReauthTime] = useState<number | null>(null)
 
+  const previousAddressRef = useRef(wallet.address)
+
+  // Invalidate stale session-dependent state when the connected account changes.
+  useEffect(() => {
+    if (previousAddressRef.current !== wallet.address) {
+      previousAddressRef.current = wallet.address
+      if (wallet.address) {
+        window.dispatchEvent(new Event('storage'))
+      }
+    }
+  }, [wallet.address])
+
   // Set last reauth time when wallet connects
   useEffect(() => {
     if (wallet.isConnected && lastReauthTime === null) {
@@ -75,9 +87,10 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const reauth = useCallback(async () => {
-    // Reconnect wallet as re-authentication
-    await wallet.connect()
-    setLastReauthTime(Date.now())
+    const success = await wallet.connect()
+    if (success) {
+      setLastReauthTime(Date.now())
+    }
   }, [wallet])
 
   const isReauthRequired = useCallback(() => {
